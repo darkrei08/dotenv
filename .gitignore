@@ -15,3 +15,4 @@
 
 # Pi Herdr Orchestration runtime state
 .worktrees/
+graphify-out/
