@@ -111,6 +111,23 @@ harness roots that need it. Non-negotiable:
 - The layout, the conflict rules and the refresh procedure are in
   `agents/LINKING.md`.
 
+## Branch model (all repositories)
+
+Every repository carries a `dev` branch: it is the integration branch and the
+default place for new work. Non-negotiable:
+
+- Start a task on `dev`. If the checkout sits on `main`/`master` and the tree is
+  clean, `git switch dev` before editing anything.
+- Feature work branches from `dev`, merges into `dev`, and never into
+  `main`/`master` directly.
+- `dev` reaches `main`/`master` only as a release merge, once the work on it is
+  verified.
+- Herdr and Pi worktrees branch from `dev`: `herdr worktree create --base dev`. A
+  worktree created from `main` starts the task on the wrong history.
+- A repository without `dev` gets one from its default branch
+  (`git switch -c dev origin/main`) and pushes it with `-u`, so the next session
+  finds it.
+
 ## Gentle-AI suite, CodeGraph and Engram (mandatory)
 
 Use the whole Gentle AI suite for every code, config or documentation change, and persist what you learn to Engram. Both are hard rules, not suggestions: do not wait to be asked.
