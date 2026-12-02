@@ -11,9 +11,11 @@ import modelPreflight, {
   applyMatrixToHaConfig,
   chooseFallback,
   getRefreshIntervalMs,
+  findGroupForRoute,
   isFresh,
   isReady,
   parsePreflightOutput,
+  readRoleGroups,
   routeKey,
   runPreflightCommand,
 } from "./model-preflight.mjs";
@@ -110,7 +112,13 @@ test("applies reachable matrix routes without changing credentials or other HA s
     },
   };
   const updated = applyMatrixToConfig(config, report);
-  assert.deepEqual(updated.groups.development.entries, [{ id: "anthropic/model:high" }]);
+  // The committed primary stays first even though the probe found it unreachable;
+  // the fallback is a runtime decision, never a rewrite of the committed path.
+  // HA entries are bare model ids: the report's effort-suffixed route is normalized.
+  assert.deepEqual(updated.groups.development.entries, [
+    { id: "old/model" },
+    { id: "anthropic/model" },
+  ]);
   assert.deepEqual(updated.groups.legacy, config.groups.legacy);
   assert.equal(updated.groups.development.name, "old");
   assert.deepEqual(updated.credentials, config.credentials);
@@ -150,7 +158,11 @@ test("the explicit apply command refreshes and atomically preserves the live HA 
     reload: async () => { reloaded = true; },
   });
   const updated = JSON.parse(readFileSync(configPath, "utf8"));
-  assert.deepEqual(updated.groups.development.entries, [{ id: "anthropic/model:high" }]);
+  // HA entries are bare model ids: the report's effort-suffixed route is normalized.
+  assert.deepEqual(updated.groups.development.entries, [
+    { id: "old/model" },
+    { id: "anthropic/model" },
+  ]);
   assert.deepEqual(updated.credentials, original.credentials);
   assert.equal(reloaded, true);
   assert.equal(released, true);
@@ -209,17 +221,21 @@ test("bounds malformed and non-finite refresh intervals to a safe default", () =
   assert.equal(getRefreshIntervalMs(undefined), DEFAULT_REFRESH_MS);
 });
 
-test("fails closed before routing when the refreshed report is stale or unbound", async () => {
+test("runs a route outside every failover group without failover and warns once", async () => {
   const pi = fakePi();
   modelPreflight(pi, {
     now: () => Date.parse("2026-10-22T00:14:00.000Z"),
     runCommand: async () => report,
   });
   await pi.handlers.get("session_start")({}, { ...ctx(), ui: { notify() {} } });
-  await assert.rejects(
-    pi.handlers.get("before_agent_start")({}, ctx("unknown/model")),
-    /not bound to a failover group/,
-  );
+  const warnings = [];
+  const unbound = { ...ctx("opencode-go/deepseek-v4.1-flash"), ui: { notify: (message, level) => warnings.push([level, message]) } };
+  await assert.doesNotReject(pi.handlers.get("before_agent_start")({}, unbound));
+  await assert.doesNotReject(pi.handlers.get("before_agent_start")({}, unbound));
+  assert.equal(pi.state.model, null);
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0][0], "warning");
+  assert.match(warnings[0][1], /no failover group/);
 });
 
 test("rejects stale or unknown refresh output, including concurrent refreshes", async () => {
@@ -374,4 +390,297 @@ test("apply command rolls back HA config atomically when ctx.reload() fails (S11
   assert.ok(lockCallCount >= 2, `expected at least 2 lock acquisitions, got ${lockCallCount}`);
 });
 
+
+test("a selected entry outside the committed entries is not a fallback", () => {
+  const report = {
+    matrix: {
+      development: {
+        entries: [{ id: "primary/model", route: "primary", provider: "p", model: "m", state: "unavailable" }],
+        selected: { id: "stray/model", route: "stray", provider: "p", model: "unapproved", state: "reachable" },
+      },
+    },
+  };
+  assert.equal(chooseFallback(report, "primary", "development"), null);
+});
+
+test("apply drops a free route the reviewer group already recorded", () => {
+  const config = {
+    defaultGroup: "reviewer",
+    groups: {
+      reviewer: {
+        entries: [{ id: "paid/model:high" }, { id: "opencode-go/beam-free" }],
+      },
+    },
+  };
+  const policy = { freeRoutes: ["opencode-go/beam-free"], reviewerGroup: "reviewer" };
+  const matrix = {
+    probe: { status: "ok" },
+    matrix: {
+      reviewer: {
+        state: "ready",
+        name: "reviewer",
+        entries: [
+          { route: "paid/model:high", provider: "paid", model: "model", effort: "high", state: "reachable" },
+          { route: "opencode-go/beam-free", provider: "opencode-go", model: "beam-free", state: "reachable" },
+        ],
+      },
+    },
+  };
+  const updated = applyMatrixToConfig(config, matrix, policy);
+  const ids = updated.groups.reviewer.entries.map((entry) => entry.id);
+  assert.equal(ids.includes("opencode-go/beam-free"), false);
+  assert.equal(ids.includes("paid/model:high"), true);
+});
+
+test("apply moves a free route recorded first behind the paid entries", () => {
+  const config = { groups: { development: { entries: [{ id: "opencode-go/beam-free" }, { id: "paid/model" }] } } };
+  const policy = { freeRoutes: ["opencode-go/beam-free"], reviewerGroup: "reviewer" };
+  const matrix = {
+    probe: { status: "ok" },
+    matrix: { development: { state: "ready", name: "development", entries: [] } },
+  };
+  const updated = applyMatrixToConfig(config, matrix, policy);
+  assert.deepEqual(updated.groups.development.entries, [{ id: "paid/model" }, { id: "opencode-go/beam-free" }]);
+});
+
+test("apply refuses a group whose entries are all free routes", () => {
+  const config = { groups: { reviewer: { entries: [{ id: "opencode-go/beam-free" }] } } };
+  const policy = { freeRoutes: ["opencode-go/beam-free"], reviewerGroup: "reviewer" };
+  const matrix = {
+    probe: { status: "ok" },
+    matrix: { reviewer: { state: "ready", name: "reviewer", entries: [] } },
+  };
+  assert.throws(() => applyMatrixToConfig(config, matrix, policy), /every recorded route is a free route/);
+});
+
+test("apply fails closed when the role policy is unreadable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-ha-no-policy-"));
+  const configPath = join(root, "ha.json");
+  const originalBytes = `${JSON.stringify({ defaultGroup: "development", groups: { development: { entries: [{ id: "old/model" }] } } })}\n`;
+  writeFileSync(configPath, originalBytes);
+  const pi = fakePi();
+  modelPreflight(pi, {
+    now: () => Date.parse("2026-10-22T00:14:00.000Z"),
+    haConfigPath: configPath,
+    rolePolicy: null,
+    lockImpl: { lock: async () => async () => {} },
+    runCommand: async () => report,
+  });
+  let notified;
+  await pi.commands.get("model-preflight").handler("apply", {
+    ...ctx(),
+    ui: { notify(msg, level) { notified = { msg, level }; } },
+    reload: async () => {},
+  });
+  assert.equal(notified.level, "error");
+  assert.match(notified.msg, /role policy is unavailable/);
+  // Nothing was written without the free-route policy.
+  assert.equal(readFileSync(configPath, "utf8"), originalBytes);
+});
+
+test("rollback refuses to overwrite a concurrent HA update", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-ha-rollback-race-"));
+  const configPath = join(root, "ha.json");
+  const originalBytes = `${JSON.stringify({ defaultGroup: "development", groups: { development: { entries: [{ id: "old/model" }] } } })}\n`;
+  writeFileSync(configPath, originalBytes);
+  const concurrentBytes = `${JSON.stringify({ credentials: { cliproxyapi: { primary: { refresh: "rotated" } } }, groups: {} })}\n`;
+  const pi = fakePi();
+  modelPreflight(pi, {
+    now: () => Date.parse("2026-10-22T00:14:00.000Z"),
+    haConfigPath: configPath,
+    lockImpl: { lock: async () => async () => {} },
+    runCommand: async () => report,
+  });
+  let notified;
+  await pi.commands.get("model-preflight").handler("apply", {
+    ...ctx(),
+    ui: { notify(msg, level) { notified = { msg, level }; } },
+    reload: async () => {
+      // A concurrent writer, for example a credential rotation, lands after our apply.
+      writeFileSync(configPath, concurrentBytes);
+      throw new Error("runtime restart failed");
+    },
+  });
+  assert.equal(notified.level, "error");
+  assert.match(notified.msg, /refusing to overwrite concurrent changes/);
+  // The concurrent write survives: rollback only undoes its own bytes.
+  assert.equal(readFileSync(configPath, "utf8"), concurrentBytes);
+});
+
 console.log("model preflight extension checks passed");
+
+test("keeps every committed route and only appends the routes the probe adds", () => {
+  const config = { groups: { development: { name: "dev", entries: [{ id: "primary/route" }, { id: "spare/route" }] } } };
+  const updated = applyMatrixToConfig(config, {
+    probe: { status: "ok" },
+    matrix: {
+      development: {
+        state: "ready",
+        entries: [{ route: "anthropic/model:high", state: "reachable", provider: "anthropic", model: "model", effort: "high" }],
+      },
+    },
+  });
+  // A temporary outage never prunes the committed chain; the probe only adds.
+  assert.deepEqual(updated.groups.development.entries, [
+    { id: "primary/route" },
+    { id: "spare/route" },
+    { id: "anthropic/model" },
+  ]);
+  assert.equal(updated.groups.development.name, "dev");
+});
+
+test("keeps committed free routes trailing when the probe adds a paid route", () => {
+  const config = { groups: { development: { entries: [{ id: "paid/primary" }, { id: "opencode-go/beam-free" }] } } };
+  const updated = applyMatrixToConfig(
+    config,
+    {
+      probe: { status: "ok" },
+      matrix: {
+        development: {
+          state: "ready",
+          entries: [
+            { route: "paid/second:high", state: "reachable", provider: "paid", model: "second" },
+          ],
+        },
+      },
+    },
+    { freeRoutes: ["opencode-go/beam-free"] },
+  );
+  // The added paid route goes before the committed free fallback.
+  assert.deepEqual(updated.groups.development.entries, [
+    { id: "paid/primary" },
+    { id: "paid/second" },
+    { id: "opencode-go/beam-free" },
+  ]);
+});
+
+test("a bound role with no resolvable group fails closed instead of skipping failover", async () => {
+  const pi = fakePi();
+  modelPreflight(pi, {
+    now: () => Date.parse("2026-10-22T00:14:00.000Z"),
+    role: "reviewer",
+    roleGroups: { reviewer: "reviewer" },
+    runCommand: async () => report,
+  });
+  await pi.handlers.get("session_start")({}, { ...ctx("anthropic/model"), ui: { notify() {} } });
+  // The report has no reviewer group, so the role has no chain: block, never bypass.
+  await assert.rejects(
+    pi.handlers.get("before_agent_start")({}, ctx("anthropic/model")),
+    /no failover group for role reviewer/,
+  );
+  assert.equal(pi.state.model, null);
+});
+
+test("never lets the probe introduce a free route", () => {
+  const policy = { reviewerGroup: "reviewer", freeRoutes: ["opencode-go/beam-free"] };
+  const config = { groups: { reviewer: { entries: [{ id: "cliproxyapi/gpt-6-sol" }] }, development: { entries: [] } } };
+  const updated = applyMatrixToConfig(
+    config,
+    {
+      probe: { status: "ok" },
+      matrix: {
+        reviewer: {
+          state: "ready",
+          entries: [{ route: "opencode-go/beam-free:high", state: "reachable", provider: "opencode-go", model: "beam-free" }],
+        },
+        development: {
+          state: "ready",
+          entries: [{ route: "opencode-go/beam-free:high", state: "reachable", provider: "opencode-go", model: "beam-free" }],
+        },
+      },
+    },
+    policy,
+  );
+  // Free routes are trailing fallbacks only: the probe never introduces one, so
+  // neither the reviewer group nor an empty group gains it as a primary.
+  assert.deepEqual(updated.groups.reviewer.entries, [{ id: "cliproxyapi/gpt-6-sol" }]);
+  assert.deepEqual(updated.groups.development.entries, []);
+});
+
+test("does not duplicate a committed route the probe also reports as reachable", () => {
+  const config = { groups: { development: { entries: [{ id: "anthropic/model" }] } } };
+  const updated = applyMatrixToConfig(config, report);
+  assert.deepEqual(updated.groups.development.entries, [{ id: "anthropic/model" }]);
+});
+
+const sharedReport = {
+  generatedAt: "2026-10-22T00:00:00.000Z",
+  expiresAt: "2026-10-22T00:15:00.000Z",
+  probe: { status: "ok", modelCount: 2 },
+  matrix: {
+    development: {
+      state: "ready",
+      selected: { route: "shared/pool:high", id: "shared/pool", provider: "shared", model: "pool", effort: "high", state: "reachable" },
+      entries: [
+        { route: "shared/primary:high", id: "shared/primary:high", provider: "shared", model: "primary", effort: "high", state: "unavailable" },
+        { route: "shared/pool:high", id: "shared/pool:high", provider: "shared", model: "pool", effort: "high", state: "reachable" },
+      ],
+    },
+    reviewer: {
+      state: "ready",
+      selected: { route: "shared/review:high", id: "shared/review", provider: "shared", model: "review", effort: "high", state: "reachable" },
+      entries: [
+        { route: "shared/primary:high", id: "shared/primary:high", provider: "shared", model: "primary", effort: "high", state: "reachable" },
+        { route: "shared/review:high", id: "shared/review:high", provider: "shared", model: "review", effort: "high", state: "reachable" },
+      ],
+    },
+  },
+};
+
+test("a shared route resolves to the executing role's own failover group", () => {
+  const roleGroups = { developer: "development", reviewer: "reviewer" };
+  // Callers pass the normalized route, exactly as routeKey produces it.
+  assert.equal(findGroupForRoute(sharedReport, "shared/primary", "reviewer", roleGroups), "reviewer");
+  assert.equal(findGroupForRoute(sharedReport, "shared/primary", "developer", roleGroups), "development");
+  // No role evidence: the committed scan order stays the fallback.
+  assert.equal(findGroupForRoute(sharedReport, "shared/primary"), "development");
+  // A route the role's own group does not hold has no failover for that role; it
+  // never borrows another role's chain.
+  assert.equal(findGroupForRoute(sharedReport, "shared/review", "developer", roleGroups), null);
+  // A role whose mapped group is absent from the report gets no chain either: only
+  // an unmapped role keeps the scan.
+  assert.equal(findGroupForRoute(sharedReport, "shared/review", "scout", { scout: "scout" }), null);
+  assert.equal(findGroupForRoute(sharedReport, "shared/primary", "unmapped-role", roleGroups), null);
+  assert.equal(findGroupForRoute(sharedReport, "shared/primary", "reviewer", null), null);
+  assert.equal(findGroupForRoute(sharedReport, null, "reviewer", roleGroups), null);
+});
+
+test("readRoleGroups returns the committed mapping and null when it is unusable", () => {
+  const mapping = readRoleGroups();
+  assert.equal(typeof mapping, "object");
+  assert.equal(mapping.developer, "development");
+  assert.equal(mapping.reviewer, "reviewer");
+  assert.equal(readRoleGroups("/nonexistent/pi-ha-role-groups.json"), null);
+});
+
+test("the plugin uses the role's group when a shared route needs a fallback", async () => {
+  const pi = fakePi();
+  modelPreflight(pi, {
+    now: () => Date.parse("2026-10-22T00:14:00.000Z"),
+    role: "reviewer",
+    roleGroups: { developer: "development", reviewer: "reviewer" },
+    runCommand: async () => structuredClone(sharedReport),
+  });
+  const notify = [];
+  await pi.handlers.get("session_start")({}, { ...ctx("shared/primary"), ui: { notify: (...args) => notify.push(args) } });
+  // shared/primary is reachable in the reviewer group, so no fallback is taken.
+  await assert.doesNotReject(
+    pi.handlers.get("before_agent_start")({}, { ...ctx("shared/primary"), ui: { notify() {} } }),
+  );
+  assert.equal(pi.state.model, null);
+
+  const unavailable = structuredClone(sharedReport);
+  unavailable.matrix.reviewer.entries[0].state = "unavailable";
+  const fallbackPi = fakePi();
+  modelPreflight(fallbackPi, {
+    now: () => Date.parse("2026-10-22T00:14:00.000Z"),
+    role: "reviewer",
+    roleGroups: { developer: "development", reviewer: "reviewer" },
+    runCommand: async () => unavailable,
+  });
+  await fallbackPi.handlers.get("session_start")({}, { ...ctx("shared/primary"), ui: { notify() {} } });
+  await fallbackPi.handlers.get("before_agent_start")({}, { ...ctx("shared/primary"), ui: { notify() {} } });
+  // The reviewer chain is used, never the development one that also holds the route.
+  assert.deepEqual(fallbackPi.state.model, { provider: "shared", id: "review" });
+  assert.equal(fallbackPi.state.effort, "high");
+});

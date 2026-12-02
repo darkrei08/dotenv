@@ -154,6 +154,20 @@ test("configuration checker accepts the matrix and rejects mismatched GGA effort
     assert.match(danglingCollision.stdout, /skill\(s\) exist in the Pi-local root/);
     rmSync(join(piSkillsDir, "project-memory"), { force: true });
 
+    // A symlink to the canonical skill is a collision too: Pi reads the canonical
+    // root directly, so the link exposes the same skill twice.
+    mkdirSync(join(fixture, ".agents/skills/project-memory"), { recursive: true });
+    symlinkSync(join(fixture, ".agents/skills/project-memory"), join(piSkillsDir, "project-memory"), "dir");
+    const canonicalLinkCollision = spawnSync("bash", [join(fixture, "check-config.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: fixture, PI_CODING_AGENT_DIR: join(fixture, "pi/agent") },
+      timeout: 10000,
+    });
+    assert.equal(canonicalLinkCollision.status, 1);
+    assert.match(canonicalLinkCollision.stdout, /skill\(s\) exist in the Pi-local root/);
+    assert.match(canonicalLinkCollision.stdout, /collisions: project-memory/);
+    rmSync(join(piSkillsDir, "project-memory"), { force: true });
+
     // Mutate live alias effort: check-config must fail when live diverges from canonical
     const liveAliasesPath = join(liveDir, "pi-ext-roles/settings.json");
     const liveAliases = JSON.parse(readFileSync(liveAliasesPath, "utf8"));
@@ -209,5 +223,23 @@ test("configuration checker accepts the matrix and rejects mismatched GGA effort
     assert.equal(readFileSync(aliasesPath, "utf8"), aliasesBefore);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("native openai-codex mirrors stay enabled next to the CLIProxyAPI targets", () => {
+  const settings = JSON.parse(readFileSync(new URL("pi/agent/settings.json", root), "utf8"));
+  const models = JSON.parse(readFileSync(new URL("pi/agent/models.json", root), "utf8"));
+  const codex = models.providers?.["openai-codex"] ?? {};
+  const defined = new Set(
+    (Array.isArray(codex.models) ? codex.models : [])
+      .map((model) => model?.id)
+      .filter((id) => typeof id === "string"),
+  );
+  for (const model of ["gpt-6-luna", "gpt-6-sol"]) {
+    assert.ok(defined.has(model), `models.json must still define openai-codex/${model}`);
+    assert.ok(
+      settings.enabledModels.includes(`openai-codex/${model}`),
+      `enabledModels must keep the native mirror openai-codex/${model}`,
+    );
   }
 });

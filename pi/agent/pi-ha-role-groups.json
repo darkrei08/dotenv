@@ -21,5 +21,12 @@
     "product-designer": "reviewer",
     "technical-writer": "summary",
     "visual-designer": "reviewer"
-  }
+  },
+  "reviewerGroup": "reviewer",
+  "freeRoutes": [
+    "opencode-go/beam-free",
+    "opencode-go/hy4-flash-free",
+    "opencode-go/iceman-contributor-free",
+    "opencode-go/longcat-2.5-free"
+  ]
 }

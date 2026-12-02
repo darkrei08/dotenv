@@ -6,7 +6,7 @@
 //   - link-skills --apply --only pi backs up the duplicate without deleting the backup (S19)
 //   - setup_env.sh no longer passes 'pi' in --agent for the project-memory install
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -136,6 +136,24 @@ test('link-skills dry-run detects Pi-local project-memory duplicate as drop-copy
     /drop-copy\s+project-memory/,
     'dry-run must report drop-copy for the Pi-local duplicate',
   );
+});
+
+test('link-skills preserves a real name collision instead of replacing differing content', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-collision-real-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const canonical = join(home, '.agents', 'skills');
+  const piLocal = join(home, '.pi', 'agent', 'skills');
+  mkdirSync(join(canonical, 'wayfinder'), { recursive: true });
+  mkdirSync(join(piLocal, 'wayfinder'), { recursive: true });
+  writeFileSync(join(canonical, 'wayfinder', 'SKILL.md'), '# wayfinder canonical');
+  writeFileSync(join(piLocal, 'wayfinder', 'SKILL.md'), '# wayfinder project override');
+
+  const result = runLinker(['--apply', '--only', 'pi', '--skill', 'wayfinder', '--root', canonical], home);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /conflict\s+wayfinder/);
+  const loser = join(piLocal, 'wayfinder');
+  assert.equal(lstatSync(loser).isSymbolicLink(), false);
+  assert.equal(readFileSync(join(loser, 'SKILL.md'), 'utf8'), '# wayfinder project override');
 });
 
 test('link-skills --apply --only pi moves duplicate to backup and preserves SKILL.md (S19)', (t) => {

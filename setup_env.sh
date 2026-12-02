@@ -202,6 +202,23 @@ install_cli_anything_hub() (
     python3 -m venv "$venv"
   fi
   if [ -f "$source/cli-hub/setup.py" ]; then
+    local resolved dirty
+    if ! resolved=$(git -C "$source" rev-parse HEAD 2>/dev/null); then
+      printf 'ERROR: adjacent CLI-Anything checkout %s has no resolvable HEAD.\n' "$source" >&2
+      return 1
+    fi
+    if [ "$resolved" != "$revision" ]; then
+      printf 'ERROR: adjacent CLI-Anything checkout %s is at %s, expected %s; refusing unpinned install.\n' "$source" "$resolved" "$revision" >&2
+      return 1
+    fi
+    if ! dirty=$(git -C "$source" status --porcelain 2>/dev/null); then
+      printf 'ERROR: could not verify cleanliness of adjacent CLI-Anything checkout %s.\n' "$source" >&2
+      return 1
+    fi
+    if [ -n "$dirty" ]; then
+      printf 'ERROR: adjacent CLI-Anything checkout %s has local modifications; refusing to editable-install unreviewed code.\n' "$source" >&2
+      return 1
+    fi
     "$venv/bin/python" -m pip install --disable-pip-version-check -e "$source/cli-hub"
   else
     "$venv/bin/python" -m pip install --disable-pip-version-check \
@@ -224,17 +241,72 @@ sync_pi() {
     '~') target="$HOME" ;;
     '~/'*) target="$HOME/${target#\~/}" ;;
   esac
+  while [[ "$target" == */ && "$target" != "/" ]]; do
+    target="${target%/}"
+  done
 
   # A leftover symlink from the old model would make rsync write back into the
-  # repo; replace it with a real directory first, backing up anything real.
+  # repo. Replace it with a real directory, but preserve the former target's
+  # runtime state (auth.json, sessions, local installs) instead of orphaning it.
   if [ -L "$target" ]; then
+    local old_target staging
+    if ! old_target=$(readlink -f "$target" 2>/dev/null); then
+      printf 'ERROR: could not resolve live Pi symlink %s; refusing to replace it.\n' "$target" >&2
+      return 1
+    fi
+    if [ -z "$old_target" ] || [ ! -d "$old_target" ]; then
+      printf 'ERROR: live Pi symlink %s does not resolve to a directory (%s); refusing to replace it.\n' "$target" "${old_target:-unresolved}" >&2
+      return 1
+    fi
+    if ! staging=$(mktemp -d "$(dirname "$target")/.pi-agent-migrate.XXXXXX"); then
+      printf 'ERROR: could not create migration staging directory beside %s.\n' "$target" >&2
+      return 1
+    fi
+    # Copy the former target into a sibling staging directory BEFORE removing the
+    # symlink. On failure the original symlink stays and the staging copy is kept
+    # for manual recovery instead of being deleted.
+    if ! cp -a "$old_target"/. "$staging"/; then
+      printf 'ERROR: could not migrate live Pi state from %s; original symlink preserved, staging kept at %s.\n' "$old_target" "$staging" >&2
+      return 1
+    fi
+    # The old symlink model could put runtime state inside the repo. The copy is
+    # now safe at the live path; refuse to proceed if any such leftover is not
+    # git-ignored, so it cannot be committed accidentally.
+    case "$old_target" in
+      "$src"|"$REPO_DIR"/*)
+        local runtime_entry repo_relative
+        while IFS= read -r -d '' runtime_entry; do
+          repo_relative=${runtime_entry#"$REPO_DIR"/}
+          if git -C "$REPO_DIR" check-ignore -q "$repo_relative"; then
+            continue
+          fi
+          if git -C "$REPO_DIR" ls-files --error-unmatch "$repo_relative" >/dev/null 2>&1; then
+            continue
+          fi
+          printf 'ERROR: untracked, non-ignored runtime entry %s in %s; protect it before replacing the symlink. Staging kept at %s.\n' "$repo_relative" "$old_target" "$staging" >&2
+          return 1
+        done < <(find "$old_target" -mindepth 1 \( -type f -o -type l \) -not -path '*/.git/*' -print0)
+        printf 'sync_pi: all repo-backed runtime entries are tracked or ignored; migrated copy is at %s\n' "$staging" >&2
+        ;;
+    esac
     rm -f "$target"
+    if ! mv -- "$staging" "$target"; then
+      printf 'ERROR: could not replace migrated Pi directory at %s; restoring symlink, staging kept at %s.\n' "$target" "$staging" >&2
+      if ! ln -s -- "$old_target" "$target"; then
+        printf 'ERROR: could not restore symlink %s -> %s; manual recovery required.\n' "$target" "$old_target" >&2
+      fi
+      return 1
+    fi
   elif [ -e "$target" ] && [ ! -d "$target" ]; then
     mv -- "$target" "$target.backup.$(date +%s)"
   fi
   mkdir -p "$target"
 
   local item
+  # Machine-specific state: an already provisioned machine owns its own model
+  # matrix, aliases, subagent policy and local pins, so a re-run must not
+  # overwrite them with the template. A new machine has no target file yet.
+  local keep_live=" settings.json subagents.json "
   for item in \
     AGENTS.md advisor-system.md MODELS.md README.md \
     settings.json models.json modes.json keybindings.json subagents.json \
@@ -242,6 +314,15 @@ sync_pi() {
     tsconfig.json package.json pi-packages.txt .pii-allowlist \
     bin packages prompts skills themes pi-extensible-workflows pi-ext-roles; do
     if [ -e "$src/$item" ]; then
+      if [[ "$keep_live" == *" $item "* ]] && [ -e "$target/$item" ]; then
+        printf 'sync_pi: keeping live %s (template value not applied)\n' "$item"
+        continue
+      fi
+      if [ "$item" = pi-ext-roles ] && [ -e "$target/$item/settings.json" ]; then
+        rsync -a --delay-updates --exclude='settings.json' "$src/$item" "$target/"
+        printf 'sync_pi: keeping live pi-ext-roles/settings.json; applying the canonical role settings\n'
+        continue
+      fi
       # --delay-updates writes each destination through a same-directory rename,
       # so startup never observes a truncated versioned file.
       rsync -a --delay-updates "$src/$item" "$target/"
@@ -257,11 +338,28 @@ sync_pi() {
     rsync -a --delay-updates --exclude='*.test.ts' --exclude='piextworkflows.ts' --exclude='pi-ext-workflows/' \
       "$src/extensions" "$target/"
   fi
-  # Pi loads direct TypeScript files as extensions. Remove test files left by older
-  # syncs; they are intentionally excluded above but rsync does not prune them.
-  find "$target/extensions" -maxdepth 1 -type f -name '*.test.ts' -delete
-  # gentle-pi owns the visual shell; remove the retired local footer override.
-  rm -f "$target/extensions/gentle-bar.ts"
+  # Pi loads direct TypeScript files as extensions. Move only repo-owned stale test
+  # files left by older syncs to a backup; never delete unowned live files.
+  if [ -d "$target/extensions" ]; then
+    local stale_test
+    find "$target/extensions" -maxdepth 1 -type f -name '*.test.ts' -print0 |
+      while IFS= read -r -d '' stale_test; do
+        if [ -f "$src/extensions/$(basename "$stale_test")" ]; then
+          mv -- "$stale_test" "$stale_test.legacy.$(date +%s)"
+        fi
+      done
+  fi
+  # gentle-pi owns the visual shell; keep one stable backup of the retired local
+  # footer override. A fixed name makes reruns idempotent and never deletes or
+  # accumulates unowned live files.
+  local gentle_bar_legacy="$target/extensions/gentle-bar.ts.legacy"
+  if [ -f "$target/extensions/gentle-bar.ts" ]; then
+    if [ -e "$gentle_bar_legacy" ]; then
+      printf 'sync_pi: retired gentle-bar.ts already backed up; leaving current file for manual review\n' >&2
+    else
+      mv -- "$target/extensions/gentle-bar.ts" "$gentle_bar_legacy"
+    fi
+  fi
 
   # Legacy role sources make pi-extensible-workflows warn on every launch; roles and
   # shared settings now live in pi-ext-roles. Keep a backup, never delete.
@@ -276,9 +374,39 @@ sync_pi() {
     printf 'sync_pi: roles/aliases missing after sync (%s)\n' "$target" >&2
     return 1
   fi
+  local role_file
+  for role_file in "$src"/pi-ext-roles/roles/*.md; do
+    [ -f "$role_file" ] || continue
+    if [ ! -f "$target/pi-ext-roles/roles/$(basename "$role_file")" ]; then
+      printf 'sync_pi: missing role %s after sync\n' "$(basename "$role_file")" >&2
+      return 1
+    fi
+  done
+  if ! command -v jq >/dev/null 2>&1; then
+    printf 'sync_pi: jq is required to verify aliases and workflow registration.\n' >&2
+    return 1
+  fi
+  # The approved role settings are repository-owned. The live file keeps the host's
+  # providers, enabledModels and compaction overrides, but its modelAliases, skills,
+  # tools and extensions must equal the canonical values; otherwise the verification
+  # below fails on the first rerun after an update, so the rerun neither applies nor
+  # succeeds, and a stale skills or extension list stays live unnoticed.
+  local live_roles="$target/pi-ext-roles/settings.json"
+  if [ -f "$live_roles" ]; then
+    if ! node "$REPO_DIR/agents/apply-role-matrix.mjs" \
+      --canonical "$src/pi-ext-roles/settings.json" --live "$live_roles"; then
+      printf 'sync_pi: could not apply the canonical role settings to %s\n' "$live_roles" >&2
+      return 1
+    fi
+  fi
+  if ! diff <(jq -S '{modelAliases, skills, tools, extensions}' "$src/pi-ext-roles/settings.json") \
+            <(jq -S '{modelAliases, skills, tools, extensions}' "$target/pi-ext-roles/settings.json") >/dev/null 2>&1; then
+    printf 'sync_pi: role settings differ from canonical settings after sync.\n' >&2
+    return 1
+  fi
 
   # Idempotently normalize pi-extensible-workflows to exclude standalone subagents UI
-  if [ -f "$target/settings.json" ] && command -v jq >/dev/null 2>&1; then
+  if [ -f "$target/settings.json" ]; then
     local tmp_settings
     tmp_settings=$(mktemp "$target/settings.json.XXXXXX")
     if jq '
@@ -289,14 +417,49 @@ sync_pi() {
         else . end
       ]
     ' "$target/settings.json" > "$tmp_settings" 2>/dev/null; then
-      # Replace the complete JSON document, never truncate the live file in place.
-      mv -f -- "$tmp_settings" "$target/settings.json"
+      # Only rewrite when the document changes, and keep the live file's ownership
+      # and mode so a rerun leaves the host file untouched.
+      if cmp -s -- "$tmp_settings" "$target/settings.json"; then
+        rm -f "$tmp_settings"
+      else
+        chmod --reference="$target/settings.json" "$tmp_settings" 2>/dev/null || true
+        chown --reference="$target/settings.json" "$tmp_settings" 2>/dev/null || true
+        # Replace the complete JSON document, never truncate the live file in place.
+        mv -f -- "$tmp_settings" "$target/settings.json"
+      fi
     else
       printf 'sync_pi: failed to normalize %s\n' "$target/settings.json" >&2
       rm -f "$tmp_settings"
       return 1
     fi
     rm -f "$tmp_settings"
+    # The live file keeps host-owned settings, but which extension files load is
+    # repository policy: a host installed before a selector was added would fail
+    # check-config.sh and no rerun could repair it.
+    if ! node "$REPO_DIR/agents/apply-package-exclusions.mjs" \
+      --canonical "$src/settings.json" --live "$target/settings.json"; then
+      printf 'sync_pi: could not apply the canonical package selectors to %s\n' "$target/settings.json" >&2
+      return 1
+    fi
+  fi
+  # Every canonical object package must be present with its selectors; a package
+  # the host added on its own is allowed to stay.
+  if ! jq -e --slurpfile canon "$src/settings.json" '
+    def proj: [.packages[]? | if type == "string" then {source: ., extensions: [], skills: []} else . end | select(type == "object")
+      | {source: (.source | if test("^npm:@[^@]*$") then . else sub("@[^@]*$"; "") end), extensions: (.extensions? // []), skills: (.skills? // [])}];
+    (. | proj) as $live | ($canon[0] | proj) - $live | length == 0
+  ' "$target/settings.json" >/dev/null 2>&1; then
+    printf 'sync_pi: package selectors differ from canonical settings after sync.\n' >&2
+    return 1
+  fi
+  if ! jq -e '
+    any(.packages[]?;
+      type == "object" and
+      .source == "npm:pi-extensible-workflows" and
+      ((.extensions // []) | index("!dist/subagents/index.js") != null))
+  ' "$target/settings.json" >/dev/null 2>&1; then
+    printf 'sync_pi: workflow package registration or subagents exclusion missing in %s\n' "$target/settings.json" >&2
+    return 1
   fi
 }
 
@@ -352,12 +515,25 @@ fi
 if ! command -v go >/dev/null 2>&1; then
   go_version=1.24.4
   archive=$(mktemp)
-  curl -fsSL "https://go.dev/dl/go${go_version}.linux-amd64.tar.gz" -o "$archive"
+  if ! curl -fsSL "https://go.dev/dl/go${go_version}.linux-amd64.tar.gz" -o "$archive"; then
+    printf 'ERROR: could not download Go %s.\n' "$go_version" >&2
+    rm -f "$archive"
+    exit 1
+  fi
   if [ -e /usr/local/go ] || [ -L /usr/local/go ]; then
     sudo rm -r -- /usr/local/go
   fi
-  sudo tar -C /usr/local -xzf "$archive"
+  if ! sudo tar -C /usr/local -xzf "$archive"; then
+    printf 'ERROR: could not extract Go %s into /usr/local.\n' "$go_version" >&2
+    rm -f "$archive"
+    exit 1
+  fi
   rm -f "$archive"
+  export PATH="/usr/local/go/bin:$PATH"
+  if ! command -v go >/dev/null 2>&1 || ! go version >/dev/null 2>&1; then
+    printf 'ERROR: Go is not executable after installation.\n' >&2
+    exit 1
+  fi
 fi
 
 if nvim_bin=$(command -v nvim); then
@@ -379,12 +555,46 @@ if [ -z "$nvim_version" ] || [ "$(printf '%s\n' 0.12.0 "$nvim_version" | sort -V
     fi
   else
     archive=$(mktemp)
-    curl -fsSL https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz -o "$archive"
-    if [ -e /opt/nvim-linux-x86_64 ] || [ -L /opt/nvim-linux-x86_64 ]; then
-      sudo rm -r -- /opt/nvim-linux-x86_64
+    if ! curl -fsSL https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz -o "$archive"; then
+      printf 'ERROR: could not download the Neovim release archive.\n' >&2
+      rm -f "$archive"
+      exit 1
     fi
-    sudo tar -C /opt -xzf "$archive"
+    staging=$(sudo mktemp -d /opt/.nvim-migrate.XXXXXX)
+    if ! sudo tar -C "$staging" -xzf "$archive"; then
+      printf 'ERROR: could not extract Neovim into %s; existing installation preserved.\n' "$staging" >&2
+      rm -f "$archive"
+      exit 1
+    fi
     rm -f "$archive"
+    candidate="$staging/nvim-linux-x86_64/bin/nvim"
+    candidate_version=$("$candidate" --version 2>/dev/null | sed -n '1s/^NVIM v//p')
+    if [ -z "$candidate_version" ] || [ "$(printf '%s\n' 0.12.0 "$candidate_version" | sort -V | head -1)" != 0.12.0 ]; then
+      printf 'ERROR: downloaded Neovim %s does not meet 0.12.0; existing installation preserved at %s.\n' "${candidate_version:-unknown}" "$staging" >&2
+      exit 1
+    fi
+    # Replace the existing installation only after the download is validated: move it
+    # aside first, and put it back if the replacement cannot be installed.
+    nvim_previous=
+    if [ -e /opt/nvim-linux-x86_64 ] || [ -L /opt/nvim-linux-x86_64 ]; then
+      nvim_previous="/opt/nvim-linux-x86_64.legacy.$(date +%s)"
+      if ! sudo mv -- /opt/nvim-linux-x86_64 "$nvim_previous"; then
+        printf 'ERROR: could not move the existing Neovim installation aside; nothing was replaced and %s is kept.\n' "$staging" >&2
+        exit 1
+      fi
+    fi
+    if ! sudo mv -- "$staging/nvim-linux-x86_64" /opt/nvim-linux-x86_64; then
+      if [ -n "$nvim_previous" ] && sudo mv -- "$nvim_previous" /opt/nvim-linux-x86_64; then
+        printf 'ERROR: could not install validated Neovim; previous installation restored.\n' >&2
+      elif [ -n "$nvim_previous" ]; then
+        printf 'ERROR: could not install validated Neovim and could not restore it; previous installation is at %s.\n' "$nvim_previous" >&2
+      else
+        printf 'ERROR: could not install validated Neovim; recovery copy at %s.\n' "$staging" >&2
+      fi
+      exit 1
+    fi
+    [ -z "$nvim_previous" ] || sudo rm -r -- "$nvim_previous"
+    sudo rmdir -- "$staging"
     nvim_bin=/opt/nvim-linux-x86_64/bin/nvim
   fi
   nvim_version=$("$nvim_bin" --version | sed -n '1s/^NVIM v//p')
@@ -413,8 +623,20 @@ fi
 
 venv="$HOME/.local/share/nvim/gigatoken-venv"
 if [ ! -x "$venv/bin/python" ]; then
-  python3 -m venv "$venv"
-  "$venv/bin/pip" install gigatoken
+  if ! python3 -m venv "$venv"; then
+    printf 'ERROR: could not create gigatoken virtualenv at %s.\n' "$venv" >&2
+    exit 1
+  fi
+fi
+if ! "$venv/bin/python" -c 'import gigatoken' >/dev/null 2>&1; then
+  if ! "$venv/bin/pip" install gigatoken; then
+    printf 'ERROR: could not install gigatoken into %s.\n' "$venv" >&2
+    exit 1
+  fi
+fi
+if ! "$venv/bin/python" -c 'import gigatoken' >/dev/null 2>&1; then
+  printf 'ERROR: gigatoken is not importable from %s after install.\n' "$venv" >&2
+  exit 1
 fi
 
 if [ "$PACKAGE_MANAGER" = arch ]; then
@@ -485,19 +707,21 @@ fi
 # its readline interface aborts the whole run with `EBADF: bad file descriptor,
 # read`, which is exactly the path a CI, `ssh -T` or scripted install takes.
 if [ "${SETUP_AI_SKIP_SKILLS:-0}" != 1 ]; then
-  npx skills add herdrdev/herdr --skill herdr --global --agent pi cline --yes </dev/null
+  npx skills add herdrdev/herdr --skill herdr --global --agent cline --yes </dev/null
   matt_skills=(
     ask-matt code-review codebase-design diagnosing-bugs domain-modeling grill-with-docs
     implement implement-spec improve-codebase-architecture pr prototype research retro
     setup-matt-pocock-skills tdd to-spec to-tickets triage wayfinder wizard grill-me
     grilling handoff teach to-questionnaire wait-what writing-for-agents
   )
-  npx skills@latest add mattpocock/skills --skill "${matt_skills[@]}" --global --agent pi cline --yes </dev/null
-  npx skills add https://github.com/pedronauck/skills --skill typescript-advanced --global --agent pi cline --yes </dev/null
-  npx skills add humanlayer/skills --skill show-me --global --agent pi cline --yes </dev/null
-  npx skills@latest add micio86dev/Engineering-Excellence --skill engineering-excellence --global --agent pi cline --yes </dev/null
+  npx skills@latest add mattpocock/skills --skill "${matt_skills[@]}" --global --agent cline --yes </dev/null
+  npx skills add https://github.com/pedronauck/skills --skill typescript-advanced --global --agent cline --yes </dev/null
+  npx skills add humanlayer/skills --skill show-me --global --agent cline --yes </dev/null
+  npx skills@latest add micio86dev/Engineering-Excellence --skill engineering-excellence --global --agent cline --yes </dev/null
   DATA_SEARCH_REF=7d19e656be75b2dc853d4edc7b3c29a9b839b8cf
   npx skills add "https://github.com/darkrei08/pi-data-search#${DATA_SEARCH_REF}" --skill reusable-data-search --global --agent cline --yes </dev/null
+  PI_MODEL_FIT_REF=v0.4.9
+  npx skills add "darkrei08/pi-model-fit#${PI_MODEL_FIT_REF}" --skill pi-model-fit --global --agent cline --yes </dev/null
 fi
 
 # Repository-centric AI memory (ai-memory-kit): the project-memory skill for pi and
@@ -518,9 +742,26 @@ if [[ "${SETUP_AI_SKIP_SKILLS:-0}" != "1" ]]; then
 fi
 # ai-memory-kit v0.1.0 used GitHub's refs/heads codeload URL for tags.
 # Rewrite it in the streamed installer until the upstream installer is fixed.
-command -v aimem >/dev/null 2>&1 || AIMEM_REF="${AIMEM_REF}" curl -fsSL "https://raw.githubusercontent.com/darkrei08/ai-memory-kit/${AIMEM_REF}/install.sh" \
-  | sed 's|/tar.gz/refs/heads/\$REF|/tar.gz/\$REF|g' \
-  | AIMEM_REF="${AIMEM_REF}" bash -s -- --no-skill
+if ! command -v aimem >/dev/null 2>&1; then
+  AIMEM_INSTALLER="$(mktemp)"
+  AIMEM_INSTALLER_PATCHED="$(mktemp)"
+  if ! curl -fsSL "https://raw.githubusercontent.com/darkrei08/ai-memory-kit/${AIMEM_REF}/install.sh" > "$AIMEM_INSTALLER"; then
+    printf 'ERROR: could not download ai-memory-kit %s installer.\n' "$AIMEM_REF" >&2
+    rm -f "$AIMEM_INSTALLER" "$AIMEM_INSTALLER_PATCHED"
+    exit 1
+  fi
+  sed 's|/tar.gz/refs/heads/\$REF|/tar.gz/\$REF|g' "$AIMEM_INSTALLER" > "$AIMEM_INSTALLER_PATCHED"
+  if ! AIMEM_REF="${AIMEM_REF}" bash "$AIMEM_INSTALLER_PATCHED" --no-skill; then
+    printf 'ERROR: ai-memory-kit %s installer failed.\n' "$AIMEM_REF" >&2
+    rm -f "$AIMEM_INSTALLER" "$AIMEM_INSTALLER_PATCHED"
+    exit 1
+  fi
+  rm -f "$AIMEM_INSTALLER" "$AIMEM_INSTALLER_PATCHED"
+fi
+if ! command -v aimem >/dev/null 2>&1; then
+  printf 'ERROR: ai-memory-kit installer completed without the aimem executable.\n' >&2
+  exit 1
+fi
 
 # AI coding CLIs — installed only when missing, via each tool's official installer.
 command -v gentle-ai >/dev/null 2>&1 || GOBIN="$HOME/.local/bin" go install github.com/gentleman-programming/gentle-ai/v2/cmd/gentle-ai@latest
