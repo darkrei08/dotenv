@@ -345,7 +345,8 @@ if ((live_settings_ok)); then
   if ! jq -e --slurpfile canon "$SETTINGS" '
       def proj: [.packages? // [] | .[]? | if type == "string" then {source: ., extensions: [], skills: []} else . end | select(type == "object")
         | {source: (.source | if test("^npm:@[^@]*$") then . else sub("@[^@]*$"; "") end), extensions: (.extensions? // []), skills: (.skills? // [])}];
-      (. | proj) as $live | ($canon[0] | proj) - $live | length == 0
+      def wants: proj | map(select((.extensions | length) > 0 or (.skills | length) > 0));
+      (. | proj) as $live | ($canon[0] | wants) - $live | length == 0
     ' "$LIVE_SETTINGS" >/dev/null; then
     if [[ "$ALLOW_LIVE_DRIFT" == "1" ]]; then
       printf 'ADVISORY %s: canonical object-package source/extensions entries differ from %s\n' \

@@ -447,7 +447,10 @@ sync_pi() {
   if ! jq -e --slurpfile canon "$src/settings.json" '
     def proj: [.packages[]? | if type == "string" then {source: ., extensions: [], skills: []} else . end | select(type == "object")
       | {source: (.source | if test("^npm:@[^@]*$") then . else sub("@[^@]*$"; "") end), extensions: (.extensions? // []), skills: (.skills? // [])}];
-    (. | proj) as $live | ($canon[0] | proj) - $live | length == 0
+    # Only selector-carrying canonical entries are required: a plain source line is a
+    # default the host may replace with its own build, which is drift, not a failure.
+    def wants: proj | map(select((.extensions | length) > 0 or (.skills | length) > 0));
+    (. | proj) as $live | ($canon[0] | wants) - $live | length == 0
   ' "$target/settings.json" >/dev/null 2>&1; then
     printf 'sync_pi: package selectors differ from canonical settings after sync.\n' >&2
     return 1
