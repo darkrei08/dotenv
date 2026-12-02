@@ -25,10 +25,11 @@ Run the whole gate before opening or updating a PR, including docs-only changes:
 bash -n setup_env.sh check-config.sh agents/install-agent-extensions.sh
 bash check-config.sh
 node --test agents/*.test.mjs pi/agent/extensions/*.test.mjs tests/medium-effort-policy.test.mjs
+bun test pi/agent/extensions   # needs `bun install` in pi/agent first, see below
 git diff --check
 ```
 
-When `bun` is installed, also run `bun test pi/agent/extensions/**/*.test.ts`.
+The Bun row needs the workflow modules' dependencies. `pi/agent/package.json` is the manifest for them and `pi/agent/node_modules` is git-ignored, so run `bun install` in `pi/agent` once per checkout (and again after a dependency change there) before the test command.
 
 Notes that keep results honest:
 
