@@ -70,7 +70,7 @@
         "-extensions/tps.ts"
       ]
     },
-    "git:github.com/darkrei08/pi-herdr-orchestration@1cf6eb01ef36fd380e0aeef08c7d128fa859a566"
+    "npm:pi-herdr-orchestration@1.8.0"
   ],
   "enabledModels": [
     "cliproxyapi/go/deepseek-v4-pro",

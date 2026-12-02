@@ -682,6 +682,13 @@ elif [ -r "$pi_packages" ]; then
     fi
   done < "$pi_packages"
 fi
+# Pi maps its own @earendil-works packages only for the package it loads, so a
+# managed npm package that imports another managed package cannot resolve them
+# from ~/.pi/agent/npm. Keep the active release's tree linked there.
+if ! bash "$REPO_DIR/agents/ensure-pi-host-packages.sh"; then
+  printf 'ERROR: the Pi host package link could not be created; npm-installed packages would fail to load.\n' >&2
+  exit 1
+fi
 # gentle-pi owns the `gentle-ai` skill. Keep one physical copy in its package,
 # but expose a Pi-local symlink so role prompts and skill reads resolve the same
 # package-owned file instead of a stale shared-root path.
