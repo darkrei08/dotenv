@@ -18,14 +18,14 @@ After merging workflow changes, run `./setup_env.sh` to synchronize the live pro
 bash setup-ai.sh --only pi-packages   # from the @darkrei08/setup-ai checkout
 ```
 
-`pi/agent/settings.json` is the effective state the Pi runtime reads, and `sync_pi` restores it on every run, so it is authoritative on a machine set up this way. The two are kept in sync by hand; the differences are deliberate:
+`pi/agent/settings.json` is the effective state the Pi runtime reads, and `sync_pi` restores it on a new machine. An already provisioned host keeps its own `settings.json` (providers, enabledModels, compaction), and `sync_pi` reconciles only the repository-owned part: the object-form package `extensions` and `skills` selectors, plus the `pi-extensible-workflows` entry, are applied from the canonical file before verification. The two are kept in sync by hand; the differences are deliberate:
 
 | `settings.json` entry | Why it is not a plain `pi-packages.txt` line |
 | --- | --- |
 | `git:github.com/vekexasia/pi-high-availability` | Plain source; all extensions enabled, including `extensions/index.ts`. Failover config is read from `~/.pi/agent/ha.json` (real file holds credentials and is git-ignored; `ha-failover.example.json` is the tracked, credentials-free template). |
 | `npm:gentle-pi` | Object form excluding `extensions/quiet-tools.ts`, `extensions/pi-pretty.ts`, and `extensions/codegraph-tools.ts`. The first two avoid the visual-shell conflict and the third avoids duplicate `codegraph` registration with `pi-extension-pack`. This package stays out of `pi-packages.txt`; the `gentle-ai` setup module installs and verifies it. |
 | `packages/pi-omplike-advisor` | The manifest writes the same directory as `~/.pi/agent/packages/pi-omplike-advisor`; both resolve to the corresponding live configuration directory. |
-| `npm:pi-extensible-workflows`, `npm:gentle-pi` | `setup-ai`'s `pi-workflows` module installs the first (published release or patched local build) and its `gentle-ai` module runs `pi install` for the second and verifies it, so they stay out of the manifest. `settings.json` must still carry them: `sync_pi` rsyncs that file over `~/.pi/agent` on every run, so an entry only a module added is dropped by the next run and the module's own readback verification then fails. |
+| `npm:pi-extensible-workflows`, `npm:gentle-pi` | `setup-ai`'s `pi-workflows` module installs the first (published release or patched local build) and its `gentle-ai` module runs `pi install` for the second and verifies it, so they stay out of the manifest. `settings.json` must still carry them: `sync_pi` reconciles the live package list from that file on every run, so an entry only a module added is reported as live drift and the module's own readback verification then fails. |
 | `npm:@router-for-me/pi-cliproxyapi-provider` | Object form copied from the Vekexasia upstream: it loads the provider and excludes `extensions/tps.ts`, the package's optional TUI elapsed-time/TPS footer helper, which its README documents as separately disableable. The manifest line carries the source only. |
 
 `pi/agent/npm/package.json` and `package-lock.json` are the tracked manifest and lockfile for the npm-backed entries; `npm/node_modules` is git-ignored and is preserved by `sync_pi`. The two module-owned packages above are deliberately absent from them: the `pi-workflows` and `gentle-ai` modules choose and verify their versions (the workflow module can install a patched local build), so pinning a published version here would duplicate that ownership. `npm:gentle-engram` and `npm:@router-for-me/pi-cliproxyapi-provider` are plain `pi-packages.txt` lines: `pi install` records them in the live `~/.pi/agent/npm/package.json`, and they are not repinned here.
@@ -136,14 +136,15 @@ Pi's footer prints `no subscription usage for this provider` for `cliproxyapi`: 
 
 Credentials live in `~/.pi/agent/auth.json` and `~/.pi/agent/cliproxyapi.json`, which are git-ignored and preserved by `sync_pi`. Pi selects live CLIProxyAPI targets from its provider catalog. The tracked files do not verify runtime credential contents or how each credential is acquired; this repository does not store or modify them.
 
-Workflow roles use the approved 2026-11-22 role-named alias matrix:
-`cliproxyapi/go/deepseek-v4.1-flash:high` for authoring, research, release, SRE, verification and design,
-except `developer` and `tests-expert`, which use direct `opencode-go/deepseek-v4.1-flash:high` for the 32K output floor;
-`cliproxyapi/gemini-3.8-flash-high` for review, oracle and security (user-confirmed after two timed-out probes,
-entitlement/quota UNVERIFIED), `cliproxyapi/deepseek-v4.1-flash:high` for scouting, and
-`cliproxyapi/go/deepseek-v4.1-flash:low` for summaries. Native direct routes are part of the active matrix
-only where explicitly listed. These assignments describe configuration only:
-catalog visibility, entitlement, inference, and quota are not interchangeable
+Workflow roles use the approved role-named alias matrix:
+`opencode-go/deepseek-v4.1-flash:high` for scout, developer and tests-expert;
+`opencode-go/deepseek-v4-pro:high` for architect, debugger, release and sre;
+`cliproxyapi/gemini-4-hydrogen-xhigh` for review, oracle, security and verifier (user-confirmed,
+entitlement/quota UNVERIFIED); `cliproxyapi/go/deepseek-v4.1-flash:high` for qa, data-engineer,
+research, market-researcher, marketing-strategist, product-designer and visual-designer; and
+`cliproxyapi/go/deepseek-v4.1-flash:low` for companion, summarizer and technical-writer.
+Native direct routes are part of the active matrix where explicitly listed. These assignments describe
+configuration only: catalog visibility, entitlement, inference, and quota are not interchangeable
 evidence.
 
 The tracked `pi/agent/pi-ha-role-groups.json` binds each role primary to a group
@@ -154,13 +155,28 @@ does not disambiguate shared models. The `model-preflight.mjs` extension invokes
 the reusable pi-model-fit preflight at session start and through `/model-preflight`, refreshes using the
 TTL cache every 15 minutes by default, and blocks agent routing when evidence is
 stale, unknown, malformed, or unavailable. Use `/model-preflight apply` after an
-explicit refresh request to atomically apply only reachable matrix routes to
-`~/.pi/agent/ha.json`; credentials and non-group HA settings are preserved. Set
+explicit refresh request to atomically add the matrix routes the report marks
+reachable to `~/.pi/agent/ha.json` while keeping every committed group entry in
+its approved order; credentials and non-group HA settings are preserved. Set
 `PI_MODEL_FIT_ROOT` or `PI_MODEL_PREFLIGHT_SCRIPT` to locate the shared
 `preflight.mjs`, `PI_MODEL_PREFLIGHT_CACHE` for the mode-600 cache path,
 `PI_MODEL_PREFLIGHT_HA_CONFIG` for the redacted HA config, and
 `PI_MODEL_PREFLIGHT_REFRESH_MS` or `PI_MODEL_PREFLIGHT_TIMEOUT_MS` for bounded
 refresh settings. No credentials or persistent aliases are changed.
+
+A route can belong to several groups, so the guard needs to know which role is
+executing before it picks a failover chain. It reads that role from
+`PI_MODEL_PREFLIGHT_ROLE` and the role-to-group mapping from
+`pi/agent/pi-ha-role-groups.json`; the role is set by the role launcher, which
+lives outside this repository (pi-ext-roles). Without the variable the guard
+falls back to the first group in the report that contains the route, which is
+the pre-existing behaviour. With it, a route the role's own group does not hold
+has no failover for that role and never borrows another role's chain, and the
+session fails closed instead of skipping the committed failover path. Without a
+role, a route outside every group is not blocked: the guard warns once and the
+session runs without failover. Free routes are trailing fallbacks only, so they
+are never a reviewer-group member or a group primary and an appended paid route
+goes before them.
 
 GPT routes remain explicit HA fallbacks; they never silently replace a
 primary route. See `pi/agent/MODELS.md` for the full alias and effort table.

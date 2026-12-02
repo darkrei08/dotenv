@@ -4,6 +4,24 @@ Review changes against THESE rules, not generic style conventions. This repo is
 a personal dotfiles / Pi-agent-config repo, forked from `vekexasia/dotenv`. It
 carries user integrations that must survive every upstream sync.
 
+## Review scope (read before anything else)
+
+The pre-commit gate receives whole staged files, but the change under review is
+the staged diff. Scope every finding to that diff:
+
+- A line the diff does not touch is out of scope. Do not fail a commit for a
+  pre-existing defect on an untouched line.
+- A real problem you notice outside the diff goes in one closing section headed
+  `OUT-OF-SCOPE` with `path:line` and one sentence each. It never changes the
+  status to FAILED and is never re-raised in a later round.
+- A diff that touches a line makes the surrounding behaviour in that block in
+  scope, not the whole file.
+- Two rules that cannot both hold (for example "preserve a host pin" and
+  "replace the pinned entry") are a contradiction, not a violation. Report it as
+  `CONTRADICTION` against the earlier rule and keep the behaviour already
+  documented in the repository.
+- `STATUS: FAILED` requires at least one finding whose fix is inside the diff.
+
 ## What this repo is
 
 - `setup_env.sh` - Linux/WSL provisioning + Pi config install. Bash.
@@ -19,7 +37,7 @@ defect. The current role matrix is derived from `pi-model-fit/scripts/report.mjs
 - `pi/agent/models.json`: preserve the `openai-codex` catalog entries for
   `gpt-6-luna` and `gpt-6-sol`. The retired `tuxevil-rotator` provider must not
   return. Do not reintroduce obsolete OpenCode workflow targets.
-- `pi/agent/pi-ext-roles/settings.json` (roles and shared role settings; `pi/agent/pi-extensible-workflows/settings.json` keeps only workflow `extensionSettings`): the user-approved 2026-11-22 subscription-aware matrix is authoritative. `developer`, `tests-expert` and `scout` use the direct `opencode-go/deepseek-v4.1-flash:high` route because it publishes 384K output and clears the 32K code floor. `architect`, `debugger`, `release` and `sre` use `opencode-go/deepseek-v4-pro:high`. `reviewer`, `oracle`, `security` and `verifier` use `cliproxyapi/gemini-3.8-flash-high`: user-confirmed, opposite-provider, with entitlement/quota UNVERIFIED after two timed-out probes. Remaining authoring, research and design roles use `cliproxyapi/go/deepseek-v4.1-flash:high`; summaries and writing use `cliproxyapi/go/deepseek-v4.1-flash:low`. Provider-family compatibility aliases are not active. Preserve the expanded `skills` list. The four verified free OpenCode routes (`beam-free`, `hy4-flash-free`, `iceman-contributor-free`, `longcat-2.5-free`) are trailing HA fallbacks only: never automatic primaries, and never members of the `reviewer` group. When a primary route is unavailable in the authenticated catalog, the role may use the first reachable route in its committed HA group at the configured effort; this is the explicit failover path, not a silent alias rewrite.
+- `pi/agent/pi-ext-roles/settings.json` (roles and shared role settings; `pi/agent/pi-extensible-workflows/settings.json` keeps only workflow `extensionSettings`): the user-approved 2026-11-22 subscription-aware matrix is authoritative. `developer`, `tests-expert` and `scout` use the direct `opencode-go/deepseek-v4.1-flash:high` route because it publishes 384K output and clears the 32K code floor. `architect`, `debugger`, `release` and `sre` use `opencode-go/deepseek-v4-pro:high`. `reviewer`, `oracle`, `security` and `verifier` use `cliproxyapi/gemini-4-hydrogen-xhigh`: user-confirmed, opposite-provider, with entitlement/quota UNVERIFIED after two timed-out probes. Remaining authoring, research and design roles use `cliproxyapi/go/deepseek-v4.1-flash:high`; summaries and writing use `cliproxyapi/go/deepseek-v4.1-flash:low`. Provider-family compatibility aliases are not active. Preserve the expanded `skills` list. The four verified free OpenCode routes (`beam-free`, `hy4-flash-free`, `iceman-contributor-free`, `longcat-2.5-free`) are trailing HA fallbacks only: never automatic primaries, and never members of the `reviewer` group. When a primary route is unavailable in the authenticated catalog, the role may use the first reachable route in its committed HA group at the configured effort; this is the explicit failover path, not a silent alias rewrite.
 - `pi/agent/settings.json`: the Pi baseline is `defaultProvider: cliproxyapi`, `defaultModel: gpt-5.6-luna`, `defaultThinkingLevel: high`, and matching `modelThinkingLevels`. `enabledModels` keeps native mirrors and current CLIProxyAPI targets; native catalogs remain defined for manual fallback. `.gga` remains on the Pi bridge with `cliproxyapi/gpt-6-sol:high` as the reviewer HA fallback until the Gemini primary is live-verified. `check-config.sh` requires that route to be enabled and listed in the reviewer HA group.
 - `pi/agent/extensions/light-web-search.ts`: the tracked extension intentionally
   replaces `pi-web-access` so only one `web_search` tool is registered; it uses

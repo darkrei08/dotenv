@@ -17,8 +17,16 @@ HA_ROLE_GROUPS="$ROOT/pi/agent/pi-ha-role-groups.json"
 PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 LIVE_SETTINGS="$PI_AGENT_DIR/settings.json"
 LIVE_WORKFLOWS_SETTINGS="$PI_AGENT_DIR/pi-ext-roles/settings.json"
+# A machine that keeps local checkouts, its own model matrix or a fork channel
+# diverges from this canonical profile on purpose. Set ALLOW_LIVE_DRIFT=1 to
+# report those comparisons as ADVISORY instead of failing the run; the canonical
+# files are still validated strictly on their own.
+ALLOW_LIVE_DRIFT="${ALLOW_LIVE_DRIFT:-0}"
 SETUP="$ROOT/setup_env.sh"
 failures=0
+# Set when a failure came from comparing the canonical files with the live host:
+# only then is ALLOW_LIVE_DRIFT=1 the relevant escape hatch.
+live_drift=0
 
 check_json_file() {
   local path=$1
@@ -60,7 +68,7 @@ check_main_compaction_owner() {
   jq -e '
     [(.packages // [])[]? |
       (if type == "string" then . else (.source // "") end)] as $packages |
-    ([ $packages[] | select(. == "npm:@sting8k/pi-vcc") ] | length) == 1 and
+    ([ $packages[] | select(test("^npm:@sting8k/pi-vcc(@[0-9]+\\.[0-9]+\\.[0-9]+)?$")) ] | length) == 1 and
     ([ $packages[] | select(test("pi-codex-context")) ] | length) == 0
   ' "$path" >/dev/null 2>&1
 }
@@ -167,7 +175,9 @@ if ! jq -e '
       if type == "array" then
         index("-extensions/quiet-tools.ts") != null and
         index("-extensions/pi-pretty.ts") != null and
-        index("-extensions/codegraph-tools.ts") != null
+        index("-extensions/codegraph-tools.ts") != null and
+        index("-extensions/gentle-agents.ts") != null and
+        index("-extensions/gentle-ai.ts") != null
       else false end))
 ' "$SETTINGS" >/dev/null 2>&1; then
   printf '%s: npm:gentle-pi must be an object with all conflicting extensions excluded\n' "$SETTINGS"
@@ -237,9 +247,15 @@ if ((versioned_workflows_ok && live_workflows_ok)) &&
     ! diff -u \
       <(jq -S '{modelAliases, tools, extensions, skills}' "$WORKFLOWS_SETTINGS") \
       <(jq -S '{modelAliases, tools, extensions, skills}' "$LIVE_WORKFLOWS_SETTINGS") >/dev/null; then
-  printf '%s: canonical modelAliases/tools/extensions/skills differ from %s\n' \
-    "$WORKFLOWS_SETTINGS" "$LIVE_WORKFLOWS_SETTINGS"
-  failures=1
+  if [[ "$ALLOW_LIVE_DRIFT" == "1" ]]; then
+    printf 'ADVISORY %s: canonical modelAliases/tools/extensions/skills differ from %s\n' \
+      "$WORKFLOWS_SETTINGS" "$LIVE_WORKFLOWS_SETTINGS"
+  else
+    printf '%s: canonical modelAliases/tools/extensions/skills differ from %s\n' \
+      "$WORKFLOWS_SETTINGS" "$LIVE_WORKFLOWS_SETTINGS"
+    failures=1
+    live_drift=1
+  fi
 fi
 
 if ! workflow_extensions=$(jq '.extensions // []' "$WORKFLOWS_SETTINGS" 2>/dev/null); then
@@ -261,11 +277,11 @@ if ! jq -e '
   $aliases["scout-model"] == "opencode-go/deepseek-v4.1-flash:high" and
   $aliases["developer-model"] == "opencode-go/deepseek-v4.1-flash:high" and
   $aliases["architect-model"] == "opencode-go/deepseek-v4-pro:high" and
-  $aliases["security-model"] == "cliproxyapi/gemini-3.8-flash-high" and
+  $aliases["security-model"] == "cliproxyapi/gemini-4-hydrogen-xhigh" and
   $aliases["qa-model"] == "cliproxyapi/go/deepseek-v4.1-flash:high" and
   $aliases["release-model"] == "opencode-go/deepseek-v4-pro:high" and
   $aliases["sre-model"] == "opencode-go/deepseek-v4-pro:high" and
-  $aliases["verifier-model"] == "cliproxyapi/gemini-3.8-flash-high" and
+  $aliases["verifier-model"] == "cliproxyapi/gemini-4-hydrogen-xhigh" and
   $aliases["companion-model"] == "cliproxyapi/go/deepseek-v4.1-flash:low" and
   $aliases["data-engineer-model"] == "cliproxyapi/go/deepseek-v4.1-flash:high" and
   $aliases["debugger-model"] == "opencode-go/deepseek-v4-pro:high" and
@@ -277,10 +293,10 @@ if ! jq -e '
   $aliases["tests-expert-model"] == "opencode-go/deepseek-v4.1-flash:high" and
   $aliases["researcher-model"] == "cliproxyapi/go/deepseek-v4.1-flash:high" and
   $aliases["summarizer-model"] == "cliproxyapi/go/deepseek-v4.1-flash:low" and
-  $aliases["reviewer-model"] == "cliproxyapi/gemini-3.8-flash-high" and
-  $aliases["oracle-model"] == "cliproxyapi/gemini-3.8-flash-high"
+  $aliases["reviewer-model"] == "cliproxyapi/gemini-4-hydrogen-xhigh" and
+  $aliases["oracle-model"] == "cliproxyapi/gemini-4-hydrogen-xhigh"
 ' "$WORKFLOWS_SETTINGS" >/dev/null 2>&1; then
-  printf '%s: workflow aliases are not the configured gateway-first matrix\n' "$WORKFLOWS_SETTINGS"
+  printf '%s: workflow aliases are not the configured role matrix\n' "$WORKFLOWS_SETTINGS"
   failures=1
 fi
 
@@ -289,7 +305,10 @@ if ! jq -e '
   .modelThinkingLevels["cliproxyapi/gpt-5.6-luna"] == "high" and
   (.enabledModels | all(.[]; type == "string" and length > 0)) and
   (.enabledModels | index("cliproxyapi/gpt-5.6-luna") != null) and
-  (.enabledModels | index("cliproxyapi/gpt-6-sol") != null)
+  (.enabledModels | index("cliproxyapi/gpt-6-sol") != null) and
+  (.enabledModels | index("cliproxyapi/gemini-4-hydrogen-xhigh") != null) and
+  (.enabledModels | index("opencode-go/deepseek-v4.1-flash") != null) and
+  (.enabledModels | index("opencode-go/deepseek-v4-pro") != null)
 ' "$SETTINGS" >/dev/null 2>&1; then
   printf '%s: defaults must be the gateway GPT-5.6 Luna high matrix with native mirrors and current gateway targets enabled\n' "$SETTINGS"
   failures=1
@@ -322,22 +341,37 @@ if ! jq -e '
 fi
 
 if ((live_settings_ok)); then
-  if ! diff -u \
-      <(jq -S '[.packages? // [] | .[]? | select(type == "object") | {source, extensions: (.extensions? // [])}] | sort_by(.source)' "$SETTINGS") \
-      <(jq -S '[.packages? // [] | .[]? | select(type == "object") | {source, extensions: (.extensions? // [])}] | sort_by(.source)' "$LIVE_SETTINGS") >/dev/null; then
-    printf '%s: canonical object-package source/extensions entries differ from %s\n' \
-      "$SETTINGS" "$LIVE_SETTINGS"
-    failures=1
+  # Only canonical entries must match; a package the host added on its own stays.
+  if ! jq -e --slurpfile canon "$SETTINGS" '
+      def proj: [.packages? // [] | .[]? | if type == "string" then {source: ., extensions: [], skills: []} else . end | select(type == "object")
+        | {source: (.source | if test("^npm:@[^@]*$") then . else sub("@[^@]*$"; "") end), extensions: (.extensions? // []), skills: (.skills? // [])}];
+      (. | proj) as $live | ($canon[0] | proj) - $live | length == 0
+    ' "$LIVE_SETTINGS" >/dev/null; then
+    if [[ "$ALLOW_LIVE_DRIFT" == "1" ]]; then
+      printf 'ADVISORY %s: canonical object-package source/extensions entries differ from %s\n' \
+        "$SETTINGS" "$LIVE_SETTINGS"
+    else
+      printf '%s: canonical object-package source/extensions entries differ from %s\n' \
+        "$SETTINGS" "$LIVE_SETTINGS"
+      failures=1
+      live_drift=1
+    fi
   fi
   # String packages are compared by base source: versions, branches and operator-local extras may differ.
   # The regex strips only a trailing @version/@commit, never the @ of a scoped npm name.
   missing_string=$(comm -23 \
-    <(jq -S -r '[.packages? // [] | .[]? | select(type == "string") | sub("@[^@/]*$"; "")] | unique[]' "$SETTINGS") \
-    <(jq -S -r '[.packages? // [] | .[]? | select(type == "string") | sub("@[^@/]*$"; "")] | unique[]' "$LIVE_SETTINGS"))
+    <(jq -S -r '[.packages? // [] | .[]? | select(type == "string") | if test("^npm:@[^@]*$") then . else sub("@[^@]*$"; "") end] | unique[]' "$SETTINGS") \
+    <(jq -S -r '[.packages? // [] | .[]? | select(type == "string") | if test("^npm:@[^@]*$") then . else sub("@[^@]*$"; "") end] | unique[]' "$LIVE_SETTINGS"))
   if [[ -n "$missing_string" ]]; then
-    printf '%s: canonical string packages missing from %s: %s\n' \
-      "$SETTINGS" "$LIVE_SETTINGS" "${missing_string//$'\n'/, }"
-    failures=1
+    if [[ "$ALLOW_LIVE_DRIFT" == "1" ]]; then
+      printf 'ADVISORY %s: canonical string packages missing from %s: %s\n' \
+        "$SETTINGS" "$LIVE_SETTINGS" "${missing_string//$'\n'/, }"
+    else
+      printf '%s: canonical string packages missing from %s: %s\n' \
+        "$SETTINGS" "$LIVE_SETTINGS" "${missing_string//$'\n'/, }"
+      failures=1
+      live_drift=1
+    fi
   fi
 fi
 
@@ -440,6 +474,19 @@ then
   failures=1
 fi
 
+# Free routes are trailing fallbacks only: never a reviewer-group member and never
+# an automatic primary of any group.
+if ! jq -e --slurpfile policy "$HA_ROLE_GROUPS" '
+  ($policy[0].freeRoutes // []) as $free |
+  ($policy[0].reviewerGroup // "reviewer") as $reviewer |
+  ([ .groups[$reviewer].entries[]? | .id as $id | select(($free | index($id)) != null) ] | length) == 0 and
+  ([ .groups[] | ((.entries // [])[0].id) as $id | select($id != null) |
+     select(($free | index($id)) != null) ] | length) == 0
+' "$HA_EXAMPLE" >/dev/null 2>&1; then
+  printf '%s: free routes must never be reviewer-group members or group primaries\n' "$HA_EXAMPLE"
+  failures=1
+fi
+
 if [[ -e "$RETIRED_EXTENSION" || -L "$RETIRED_EXTENSION" ]]; then
   printf '%s: retired repository extension must not exist\n' "$RETIRED_EXTENSION"
   failures=1
@@ -474,12 +521,9 @@ if ((manifest_ok)) && [[ -d "$PI_SKILLS_DIR" ]]; then
     while IFS= read -r skill; do
       [[ -z "$skill" ]] && continue
       pi_entry="$PI_SKILLS_DIR/$skill"
-      # Only an existing symlink to the canonical skill is a linker artifact (expected;
-      # skip it). A real directory, a dangling link, or a link to elsewhere is a collision.
-      if [[ -L "$pi_entry" ]] && [[ -e "$pi_entry" ]] &&
-         [[ "$(readlink -f "$pi_entry")" == "${HOME}/.agents/skills/$skill" ]]; then
-        continue
-      fi
+      # Pi already reads the canonical root (~/.agents/skills) directly, so ANY entry
+      # here loads the same skill twice: a real directory and a symlink to the
+      # canonical skill are both collisions, not linker artifacts to skip.
       if [[ -e "$pi_entry" || -L "$pi_entry" ]]; then
         collisions+=("$skill")
       fi
@@ -493,6 +537,9 @@ if ((manifest_ok)) && [[ -d "$PI_SKILLS_DIR" ]]; then
 fi
 
 if ((failures)); then
+  if ((live_drift)) && [[ "$ALLOW_LIVE_DRIFT" != "1" ]]; then
+    printf 'hint: a host that intentionally keeps local model aliases or local package pins can re-run with ALLOW_LIVE_DRIFT=1 to report those live comparisons as advisory\n'
+  fi
   exit 1
 fi
 printf 'config check passed: %s and %s\n' "$SETTINGS" "$SETUP"
