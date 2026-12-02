@@ -21,7 +21,7 @@ import {
   imageSourcesForResult,
   redactSensitive,
   type ImageSource,
-} from "./compact-rendering.js";
+} from "./lib/compact-rendering.js";
 
 const PATCH_FLAG = "__compactToolsPatched" as const;
 
