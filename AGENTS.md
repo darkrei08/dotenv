@@ -1,3 +1,14 @@
+## Repository work
+
+Contribution policy is `CONTRIBUTING.md` (issue-first, validation gate, PR template, container rows for script changes); review authority is `REVIEW_RULES.md`. Verify before claiming a change works:
+
+```bash
+bash -n setup_env.sh check-config.sh agents/install-agent-extensions.sh
+bash check-config.sh      # ALLOW_LIVE_DRIFT=1 on a host that keeps its own model matrix
+node --test agents/*.test.mjs pi/agent/extensions/*.test.mjs tests/medium-effort-policy.test.mjs
+git diff --check
+```
+
 ## Agent skills
 
 ### Issue tracker

@@ -61,10 +61,12 @@ Engineering-Excellence skill, or the same file under its upstream repository.
 
 ## Workflow and agents
 
+**Subagent delegation from gentle-pi is disabled in this installation.** `settings.json` excludes `-extensions/gentle-agents.ts` and `-extensions/gentle-ai.ts` from `npm:gentle-pi`, filters `!dist/subagents/index.js` from `npm:pi-extensible-workflows`, and `pi-extensible-workflows/settings.json` sets `subagents.enabled: false`; `~/.pi/gentle-ai/background-subagents.json` is `off`. The delegation triggers in the `gentle-ai` skill and in the pi-ext-roles role prompts describe tools that are not registered here: do the work inline, or use the `workflow` tool explicitly when the operator asks for it. To re-enable, reverse those four settings; `GENTLE_PI_AGENTS` and `GENTLE_PI_BACKGROUND_SUBAGENTS` alone do not (a global/project policy file outranks the env var). `pi-herdsman` keeps its own subagent fleet; that is a separate package.
+
 For complex work use the workflow tool. You should pick the proper agent per task unless specified. Check model aliases.
 Do not use other models unless requested by the user.
 
-Prefer an existing workflow function when it matches the task; When uncertain open the script with `~/.pi/agent/bin/open-nvim.sh <path>` for operator review. Never alter operator edits. 
+Prefer an existing workflow function when it matches the task; When uncertain open the script with `~/.pi/agent/bin/open-nvim.sh <path>` for operator review. Never alter operator edits.
 
 When using workflow, unless specified, launch it in foreground and without any kind of budget limits.
 

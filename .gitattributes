@@ -1,1 +1,9 @@
+# Normalize every text file to LF in the repository so Linux, macOS and Windows
+# checkouts agree and `git diff --check` stops reporting CR as trailing whitespace.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.sh text eol=lf
+
 graphify-out/graph.json merge=graphify
