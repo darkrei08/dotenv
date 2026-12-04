@@ -142,7 +142,7 @@ required_packages=(
   npm:gentle-engram
   npm:@router-for-me/pi-cliproxyapi-provider
   npm:@piewf/herdr
-  npm:pi-herdr-orchestration@1.8.1
+  npm:pi-herdr-orchestration@1.8.7
 )
 missing_packages=()
 for package in "${required_packages[@]}"; do
