@@ -58,7 +58,7 @@ git:github.com/gotgenes/pi-anthropic-auth
 npm:gentle-engram
 npm:@router-for-me/pi-cliproxyapi-provider
 npm:@piewf/herdr
-npm:pi-herdr-orchestration@1.8.1
+npm:pi-herdr-orchestration@1.8.7
 # Role registry and model resolver for pi-extensible-workflows.
 npm:@piewf/pi-ext-roles
 git:github.com/gwelinder/pi-extension-pack
